@@ -21,7 +21,6 @@ pub struct OpenAi {
     model: String,
     reasoning_effort: String,
     estimate_cost: bool,
-    web_search: bool,
 }
 
 #[derive(Deserialize)]
@@ -59,7 +58,6 @@ impl OpenAi {
         model: String,
         reasoning_effort: String,
         estimate_cost: bool,
-        web_search: bool,
     ) -> Result<Self> {
         ensure!(
             !estimate_cost || model == "gpt-6-luna",
@@ -83,7 +81,6 @@ impl OpenAi {
             model,
             reasoning_effort,
             estimate_cost,
-            web_search,
         })
     }
 
@@ -129,9 +126,7 @@ impl Llm for OpenAi {
         mut on_event: impl FnMut(ResponseEvent) -> Result<()>,
     ) -> Result<Response> {
         let mut tools = request.tools.to_vec();
-        if self.web_search {
-            tools.push(json!({"type": "web_search"}));
-        }
+        tools.push(json!({"type": "web_search"}));
         let mut body = json!({
             "model": self.model,
             "instructions": request.instructions,
@@ -141,12 +136,10 @@ impl Llm for OpenAi {
             "stream": true,
             "parallel_tool_calls": true,
             "max_output_tokens": MAX_OUTPUT_TOKENS,
+            "max_tool_calls": MAX_WEB_CALLS,
             "reasoning": {"effort": self.reasoning_effort},
             "service_tier": if self.estimate_cost { "default" } else { "auto" },
         });
-        if self.web_search {
-            body["max_tool_calls"] = json!(MAX_WEB_CALLS);
-        }
         if let Some(threshold) = request.compact_threshold {
             body["context_management"] = json!([{
                 "type": "compaction",

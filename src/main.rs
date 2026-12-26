@@ -144,7 +144,6 @@ async fn run(mut args: cli::Args) -> Result<ExitCode> {
         model.clone(),
         reasoning_effort.clone(),
         max_cost_micros > 0.0,
-        !args.no_web_search,
     )?;
     let registered_tools: [&dyn tools::Tool; 4] = [
         &tools::ReadTool,

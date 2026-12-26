@@ -23,9 +23,6 @@ use crate::session_store::SessionStore;
 pub(crate) struct Args {
     /// Run one task, or omit for interactive mode
     pub task: Option<String>,
-    /// Disable OpenAI's hosted Web Search tool
-    #[arg(long)]
-    pub(crate) no_web_search: bool,
     /// Resume a saved session from its original working directory
     #[arg(long)]
     pub(crate) resume: Option<String>,

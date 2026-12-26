@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::llms::{Request, Usage};
 use crate::responses::compaction::Compaction;
@@ -9,6 +9,7 @@ pub(crate) const DEFAULT_COMPACT_THRESHOLD: u64 = 200_000;
 
 pub(crate) struct Context {
     input_start: usize,
+    calls_before_compaction: Vec<usize>,
     compact_threshold: Option<u64>,
 }
 
@@ -16,46 +17,33 @@ impl Context {
     pub fn new(compact_threshold: Option<u64>) -> Self {
         Self {
             input_start: 0,
+            calls_before_compaction: Vec::new(),
             compact_threshold,
         }
     }
 
     pub fn restore(&mut self, history: &[Value]) {
         self.input_start = 0;
-        let mut pending_calls = HashSet::new();
-        for (index, item) in history.iter().enumerate() {
-            match item["type"].as_str() {
-                Some(ToolCall::TYPE) => {
-                    if let Some(call_id) = item["call_id"].as_str() {
-                        pending_calls.insert(call_id);
-                    }
-                }
-                Some(ToolCallOutput::TYPE) => {
-                    if let Some(call_id) = item["call_id"].as_str() {
-                        pending_calls.remove(call_id);
-                    }
-                }
-                _ => {}
-            }
-            if Compaction::from_item(item).is_some() && pending_calls.is_empty() {
-                self.input_start = index;
-            }
-        }
-    }
-
-    pub fn input<'a>(&self, history: &'a [Value]) -> &'a [Value] {
-        &history[self.input_start..]
+        self.calls_before_compaction.clear();
+        self.advance_compaction(history, 0);
     }
 
     pub fn request<'a>(
         &self,
         history: &'a [Value],
-        instructions: &'a str,
+        prefix: &'a [Value],
         tools: &'a [Value],
     ) -> Request<'a> {
+        let retained_calls = self
+            .calls_before_compaction
+            .iter()
+            .map(|&index| &history[index]);
         Request {
-            instructions,
-            input: self.input(history),
+            input: prefix
+                .iter()
+                .chain(retained_calls)
+                .chain(&history[self.input_start..])
+                .collect(),
             tools,
             compact_threshold: self.compact_threshold,
         }
@@ -67,21 +55,7 @@ impl Context {
         output: &[Value],
         usage: Option<&Usage>,
     ) -> Option<String> {
-        let mut compacted = false;
-        let mut pending_call = false;
-        for (offset, item) in output.iter().enumerate() {
-            // Every local call must still precede its output in the next request.
-            if item["type"] == ToolCall::TYPE {
-                pending_call = true;
-            }
-            if Compaction::from_item(item).is_some() {
-                compacted = true;
-                if !pending_call {
-                    self.input_start = response_start + offset;
-                }
-            }
-        }
-        if compacted {
+        if self.advance_compaction(output, response_start) {
             return Some("Context compacted.".to_owned());
         }
         let threshold = self.compact_threshold?;
@@ -91,5 +65,38 @@ impl Context {
                 "Context input usage: {input_tokens} tokens (compaction threshold: {threshold} rendered tokens)."
             )
         })
+    }
+
+    fn advance_compaction(&mut self, items: &[Value], start: usize) -> bool {
+        let Some(boundary) = items
+            .iter()
+            .rposition(|item| Compaction::from_item(item).is_some())
+        else {
+            return false;
+        };
+
+        // Keep calls whose results had not been recorded at the new boundary.
+        let mut pending_calls = HashMap::new();
+        for (index, item) in items[..boundary].iter().enumerate() {
+            let Some(call_id) = item["call_id"].as_str() else {
+                continue;
+            };
+            match item["type"].as_str() {
+                Some(ToolCall::TYPE) => {
+                    pending_calls.insert(call_id, start + index);
+                }
+                Some(ToolCallOutput::TYPE) => {
+                    pending_calls.remove(call_id);
+                }
+                _ => {}
+            }
+        }
+
+        self.input_start = start + boundary;
+        self.calls_before_compaction.clear();
+        self.calls_before_compaction
+            .extend(pending_calls.into_values());
+        self.calls_before_compaction.sort_unstable();
+        true
     }
 }

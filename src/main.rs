@@ -4,13 +4,12 @@ mod llms;
 mod repositories;
 mod responses;
 mod session;
-mod session_store;
 mod tools;
 
 use std::collections::HashMap;
 use std::env;
 use std::fs::OpenOptions;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, IsTerminal};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,13 +18,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 
+use agent::ToolExecutor;
 use agent::agent_loop::AgentLoop;
 use agent::context::{Context as AgentContext, DEFAULT_COMPACT_THRESHOLD};
 use agent::limit::Limit;
 use agent::prompt::Prompt;
-use agent::{MICROS_PER_DOLLAR, ToolExecutor};
-use repositories::session_store::SessionStoreRepository;
-use session_store::SessionStore;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -54,6 +51,10 @@ async fn run(mut args: cli::Args) -> Result<ExitCode> {
         command.run(&out_dir)?;
         return Ok(ExitCode::SUCCESS);
     }
+    ensure!(
+        args.task.is_some() || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+        "interactive mode requires a terminal. Pass a task as an argument."
+    );
     let env_file: HashMap<String, String> = match OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -113,19 +114,6 @@ async fn run(mut args: cli::Args) -> Result<ExitCode> {
         .parse::<usize>()
         .context("TASK_MAX_STEPS must be a positive integer")?;
     ensure!(max_steps > 0, "TASK_MAX_STEPS must be a positive integer");
-    let max_usd = setting("TASK_MAX_USD")
-        .as_deref()
-        .unwrap_or("5")
-        .parse::<f64>()
-        .context("TASK_MAX_USD must be a nonnegative dollar amount")?;
-    let max_cost_micros = (max_usd * MICROS_PER_DOLLAR).round();
-    ensure!(
-        max_usd >= 0.0
-            && (0.0..u64::MAX as f64).contains(&max_cost_micros)
-            && (max_usd == 0.0 || max_cost_micros >= 1.0),
-        "TASK_MAX_USD is out of range"
-    );
-
     let compact_threshold = setting("CONTEXT_COMPACT_TOKENS")
         .map(|value| {
             value
@@ -139,12 +127,7 @@ async fn run(mut args: cli::Args) -> Result<ExitCode> {
         "CONTEXT_COMPACT_TOKENS must be at least 1000, or 0 to disable compaction"
     );
     let prompt = Prompt::new(&workspace).context("could not build the task prompt")?;
-    let client = llms::OpenAi::new(
-        &key,
-        model.clone(),
-        reasoning_effort.clone(),
-        max_cost_micros > 0.0,
-    )?;
+    let client = llms::OpenAi::new(&key, model.clone(), reasoning_effort.clone())?;
     let registered_tools: [&dyn tools::Tool; 4] = [
         &tools::ReadTool,
         &tools::EditTool,
@@ -154,13 +137,11 @@ async fn run(mut args: cli::Args) -> Result<ExitCode> {
     let executor = ToolExecutor::new(&workspace, &registered_tools);
     let compact_threshold = (compact_threshold != 0).then_some(compact_threshold);
     let context = AgentContext::new(compact_threshold);
-    let session_repository = SessionStoreRepository::new(&out_dir.join("session.jsonl"));
-    let store = SessionStore::new(&out_dir, &workspace, session_repository);
-    let limit = Limit::new(timeout, tool_timeout, max_steps, max_cost_micros as u64);
+    let limit = Limit::new(timeout, tool_timeout, max_steps);
     let agent_loop = AgentLoop::new(prompt, &client, executor, limit, context);
     cli::run(
         args,
-        store,
+        &out_dir,
         agent_loop,
         cli::UiConfig {
             workspace: &workspace,
@@ -173,11 +154,9 @@ async fn run(mut args: cli::Args) -> Result<ExitCode> {
 }
 
 fn session_out_dir() -> Result<PathBuf> {
-    let state = env::var_os("XDG_STATE_HOME")
+    let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .filter(|path| path.is_absolute())
-        .context("set XDG_STATE_HOME or HOME to an absolute directory")?;
-    Ok(state.join("daiku/sessions"))
+        .context("set HOME to an absolute directory")?;
+    Ok(home.join(".daiku/sessions"))
 }

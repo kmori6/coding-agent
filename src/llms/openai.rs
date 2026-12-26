@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
@@ -20,7 +20,6 @@ pub struct OpenAi {
     http: reqwest::Client,
     model: String,
     reasoning_effort: String,
-    estimate_cost: bool,
 }
 
 #[derive(Deserialize)]
@@ -53,16 +52,7 @@ enum StreamEvent {
 }
 
 impl OpenAi {
-    pub fn new(
-        key: &str,
-        model: String,
-        reasoning_effort: String,
-        estimate_cost: bool,
-    ) -> Result<Self> {
-        ensure!(
-            !estimate_cost || model == "gpt-6-luna",
-            "cost estimation is unavailable for {model:?}; set TASK_MAX_USD=0 to disable the dollar limit"
-        );
+    pub fn new(key: &str, model: String, reasoning_effort: String) -> Result<Self> {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", key.trim()))
             .context("invalid OPENAI_API_KEY format")?;
         authorization.set_sensitive(true);
@@ -80,56 +70,20 @@ impl OpenAi {
             http,
             model,
             reasoning_effort,
-            estimate_cost,
         })
-    }
-
-    fn finish_response(&self, mut response: Response) -> Response {
-        if self.estimate_cost
-            && let Some(usage) = &response.usage
-        {
-            // GPT-6 Luna Standard rates in billionths of a dollar per token.
-            let (input_rate, read_rate, write_rate, output_rate) = if usage.input_tokens > 272_000 {
-                (200, 20, 250, 750)
-            } else {
-                (100, 10, 125, 500)
-            };
-            let cache_reads = usage
-                .input_tokens_details
-                .cached_tokens
-                .min(usage.input_tokens);
-            let cache_writes = usage
-                .input_tokens_details
-                .cache_write_tokens
-                .min(usage.input_tokens - cache_reads);
-            let uncached = usage.input_tokens - cache_reads - cache_writes;
-            let token_cost_nanos = uncached * input_rate
-                + cache_reads * read_rate
-                + cache_writes * write_rate
-                + usage.output_tokens * output_rate;
-            let searches = response.tool_usage.as_ref().map_or_else(
-                || response.web_search_calls() as u64,
-                |usage| usage["web_search"]["num_requests"].as_u64().unwrap_or(0),
-            );
-            // A billable web search costs $0.01 in addition to model tokens.
-            response.estimated_cost_micros =
-                Some(token_cost_nanos.div_ceil(1000) + searches * 10_000);
-        }
-        response
     }
 }
 
 impl Llm for OpenAi {
     async fn respond(
         &self,
-        request: Request<'_>,
+        request: &Request<'_>,
         mut on_event: impl FnMut(ResponseEvent) -> Result<()>,
     ) -> Result<Response> {
         let mut tools = request.tools.to_vec();
         tools.push(json!({"type": "web_search"}));
         let mut body = json!({
             "model": self.model,
-            "instructions": request.instructions,
             "input": request.input,
             "tools": tools,
             "store": false,
@@ -138,7 +92,7 @@ impl Llm for OpenAi {
             "max_output_tokens": MAX_OUTPUT_TOKENS,
             "max_tool_calls": MAX_WEB_CALLS,
             "reasoning": {"effort": self.reasoning_effort},
-            "service_tier": if self.estimate_cost { "default" } else { "auto" },
+            "service_tier": "default",
         });
         if let Some(threshold) = request.compact_threshold {
             body["context_management"] = json!([{
@@ -237,7 +191,7 @@ impl Llm for OpenAi {
                             on_event(event)?;
                         }
                     }
-                    return Ok(self.finish_response(response));
+                    return Ok(response);
                 }
                 StreamEvent::OutputItemAdded { item } => match item["type"].as_str() {
                     Some("web_search_call") => {

@@ -15,7 +15,7 @@ pub(crate) const MAX_WEB_CALLS: usize = 3;
 pub(crate) trait Llm {
     async fn respond(
         &self,
-        request: Request<'_>,
+        request: &Request<'_>,
         on_event: impl FnMut(ResponseEvent) -> Result<()>,
     ) -> Result<Response>;
 }
@@ -55,10 +55,8 @@ pub(crate) enum WebSearchStatus {
     Unconfirmed,
 }
 
-#[derive(Clone, Copy)]
 pub struct Request<'a> {
-    pub instructions: &'a str,
-    pub input: &'a [Value],
+    pub input: Vec<&'a Value>,
     pub tools: &'a [Value],
     pub compact_threshold: Option<u64>,
 }
@@ -84,9 +82,6 @@ pub struct Response {
     pub usage: Option<Usage>,
     pub incomplete_details: Option<IncompleteDetails>,
     pub error: Option<ResponseError>,
-    tool_usage: Option<Value>,
-    #[serde(skip)]
-    pub estimated_cost_micros: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -138,13 +133,6 @@ pub struct InputTokens {
 }
 
 impl Response {
-    pub fn web_search_calls(&self) -> usize {
-        self.output
-            .iter()
-            .filter(|item| item["type"] == "web_search_call")
-            .count()
-    }
-
     pub fn reply_text(&self) -> String {
         self.output
             .iter()

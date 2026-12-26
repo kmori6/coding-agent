@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -12,6 +12,26 @@ pub(crate) struct SessionRepository {
 }
 
 impl SessionRepository {
+    pub(crate) fn read_header<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("could not open {path:?}")),
+        };
+        let mut line = Vec::new();
+        BufReader::with_capacity(512, file).read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        serde_json::from_slice(&line)
+            .map(Some)
+            .with_context(|| format!("invalid session header in {path:?}"))
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)

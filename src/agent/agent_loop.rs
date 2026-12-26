@@ -85,9 +85,6 @@ impl<'tools, 'llm, L: Llm> AgentLoop<'tools, 'llm, L> {
             self.context.restore(session.history());
 
             session.append_record(Record::Input {
-                item: serde_json::to_value(Message::user(self.prompt.guidance.to_string()))?,
-            })?;
-            session.append_record(Record::Input {
                 item: serde_json::to_value(Message::user(user_prompt))?,
             })?;
 
@@ -135,7 +132,6 @@ impl<'tools, 'llm, L: Llm> AgentLoop<'tools, 'llm, L> {
                         .map_err(|_| anyhow::anyhow!("terminal UI event receiver closed"))?;
                 }
                 let response = response.context("OpenAI inference failed")?;
-                self.limit.record_cost(response.estimated_cost_micros);
                 if let Some(response_usage) = &response.usage {
                     usage.input_tokens += response_usage.input_tokens;
                     usage.input_tokens_details.cached_tokens +=
@@ -220,7 +216,6 @@ impl<'tools, 'llm, L: Llm> AgentLoop<'tools, 'llm, L> {
                 }
 
                 if calls.is_empty() {
-                    self.limit.check_cost()?;
                     let mut steered = text.is_empty();
                     while let Ok(prompt) = control.steering.try_recv() {
                         session.append_record(Record::Input {
@@ -324,16 +319,14 @@ impl<'tools, 'llm, L: Llm> AgentLoop<'tools, 'llm, L> {
         mut on_event: impl FnMut(ResponseEvent) -> Result<()>,
     ) -> Result<Response> {
         let tools = self.executor.definitions();
-        let request = self
-            .context
-            .request(history, &self.prompt.instructions, &tools);
+        let request = self.context.request(history, &self.prompt.prefix, &tools);
         let mut retries = 0;
         loop {
             self.limit.start_step()?;
             let mut streamed = false;
             let attempt = self
                 .limit
-                .wait(self.llm.respond(request, |event| {
+                .wait(self.llm.respond(&request, |event| {
                     if matches!(event, ResponseEvent::TextDelta { .. }) {
                         streamed = true;
                     }
